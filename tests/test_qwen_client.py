@@ -20,6 +20,7 @@ class FakeElement:
 
     def __init__(self, text=""):
         self.text = text
+        self.children = {}
 
     def is_displayed(self):
         return True
@@ -32,6 +33,10 @@ class FakeElement:
 
     def get_attribute(self, name):
         return None
+
+    def find_elements(self, by, selector):
+        # скоуп-поиск внутри узла (кнопка «Копировать» внутри сообщения)
+        return self.children.get(selector, [])
 
 
 class FakeDriver:
@@ -52,16 +57,35 @@ class FakeDriver:
             if len(args) >= 2:
                 setattr(args[0], "_value", args[1])
             return True
+        if "arguments[0].click()" in script:
+            # симуляция успешной отправки: поле ввода очищается
+            for els in self.elements.values():
+                for el in els:
+                    if hasattr(el, "_value"):
+                        el._value = ""
+            return True
         if "outerHTML" in script:
             return self._html
         if "innerText" in script:
-            return self._text
+            # текст конкретного узла, иначе весь текст страницы
+            el = args[0] if args else None
+            t = getattr(el, "text", "") if el is not None else ""
+            return t if t else self._text
         if "document.body ? true" in script:
             return True
         if "arguments[0].value" in script or "textContent" in script:
             el = args[0] if args else None
             return getattr(el, "_value", getattr(el, "text", ""))
         return None
+
+    def execute_cdp_cmd(self, cmd, params):
+        # CDP Input.insertText — доверенный ввод: текст попадает в поле
+        self.executed_scripts.append((f"cdp:{cmd}", params))
+        if cmd == "Input.insertText":
+            for els in self.elements.values():
+                for el in els:
+                    el._value = params.get("text", "")
+        return {}
 
     def find_elements(self, by, selector):
         return self.elements.get(selector, [])
@@ -149,18 +173,37 @@ class TestQwenClient:
         # textarea найдена и видима
         textarea = FakeElement("")
         driver.elements["textarea"] = [textarea]
-        # nativeSetter путь: execute_script вернёт None для value-скрипта,
-        # поэтому проверяем что send_or_enter вызван через Enter
+        # кнопка отправки дорисовывается React после ввода
+        driver.elements[".chat-prompt-send-button button"] = [FakeElement()]
+        # PRIMARY: CDP Input.insertText (доверенный ввод для React)
         assert client.send_prompt("Hello qwen") is True
-        # execute_script вызывался для вставки (скрипт с nativeSetter)
-        assert any("nativeSetter" in s for s, _ in driver.executed_scripts)
+        assert any("cdp:Input.insertText" in s
+                   for s, _ in driver.executed_scripts)
+        # успешная отправка очистила поле
+        assert textarea._value == ""
 
     def test_send_prompt_no_textarea_returns_false(self):
         driver = FakeDriver()
         client, _ = self._make_client(driver)
         client.connect()
         driver.elements.clear()
-        assert client.send_prompt("x") is False
+        assert client.send_prompt("x", wait_textarea=0.2) is False
+
+    def test_click_new_chat_clicks_button(self):
+        driver = FakeDriver()
+        client, _ = self._make_client(driver)
+        client.connect()
+        sel = QWEN_SELECTORS["new_chat"][0]
+        driver.elements[sel] = [FakeElement()]
+        assert client._click_new_chat() is True
+        assert any("arguments[0].click()" in s
+                   for s, _ in driver.executed_scripts)
+
+    def test_click_new_chat_no_button_returns_false(self):
+        driver = FakeDriver()
+        client, _ = self._make_client(driver)
+        client.connect()
+        assert client._click_new_chat() is False
 
     def test_wait_thinking_started_change(self):
         driver = FakeDriver()
@@ -185,21 +228,29 @@ class TestQwenClient:
         driver = FakeDriver()
         client, _ = self._make_client(driver)
         client.connect()
-        driver.elements[QWEN_SELECTORS["copy_answer_button"][0]] = [FakeElement("copy")]
+        # новый контракт: кнопка «Копировать» ищется СТРОГО внутри последнего
+        # сообщения ассистента (глобальные кнопки давали мусор из сайдбара)
+        node = FakeElement("message text")
+        node.children[QWEN_SELECTORS["copy_answer_button"][0]] = [
+            FakeElement("copy")]
+        driver.elements[QWEN_SELECTORS["assistant_message"][0]] = [node]
         # client.py импортирует ClipboardManager лениво (from agent.clipboard)
         # внутри extract_answer → патчим класс в agent.clipboard.
         import agent.clipboard
         original = agent.clipboard.ClipboardManager
 
+        # копия короче min_len=50 считается промахом → текст длинный
+        long_answer = "ANSWER TEXT " + "0123456789" * 6
+
         class FakeClipboard:
             @staticmethod
             def get_text():
-                return "ANSWER TEXT"
+                return long_answer
 
         agent.clipboard.ClipboardManager = FakeClipboard
         try:
             ans = client.extract_answer()
-            assert ans == "ANSWER TEXT"
+            assert ans == long_answer
         finally:
             agent.clipboard.ClipboardManager = original
 
@@ -236,6 +287,56 @@ class TestQwenClient:
     def test_normalize_answer_text_empty(self):
         assert QwenClient.normalize_answer_text("") == ""
         assert QwenClient.normalize_answer_text(None) == ""
+
+    def test_braces_balanced(self):
+        assert QwenClient._braces_balanced('{"a": 1}') is True
+        assert QwenClient._braces_balanced('{"a": ') is False
+        assert QwenClient._braces_balanced("просто текст") is False
+
+    def test_extract_answer_truncated_copy_prefers_inner_text(self):
+        driver = FakeDriver()
+        client, _ = self._make_client(driver)
+        client.connect()
+        full = '{"checks": [{"id": "АР-01", "status": "pass", "evidence": "полный текст свидетельства"}], "confidence": 0.9}'
+        node = FakeElement(full)
+        node.children[QWEN_SELECTORS["copy_answer_button"][0]] = [FakeElement("copy")]
+        driver.elements[QWEN_SELECTORS["assistant_message"][0]] = [node]
+        import agent.clipboard
+        original = agent.clipboard.ClipboardManager
+
+        class FakeClipboard:
+            @staticmethod
+            def get_text():
+                return '{"checks": [{"id": "АР-01", "status": "pass", "evidence": "обрыв'
+
+        agent.clipboard.ClipboardManager = FakeClipboard
+        try:
+            ans = client.extract_answer()
+            assert ans == full
+        finally:
+            agent.clipboard.ClipboardManager = original
+
+    def test_extract_answer_prose_without_braces_kept(self):
+        driver = FakeDriver()
+        client, _ = self._make_client(driver)
+        client.connect()
+        node = FakeElement("короткий узел")
+        node.children[QWEN_SELECTORS["copy_answer_button"][0]] = [FakeElement("copy")]
+        driver.elements[QWEN_SELECTORS["assistant_message"][0]] = [node]
+        import agent.clipboard
+        original = agent.clipboard.ClipboardManager
+
+        class FakeClipboard:
+            @staticmethod
+            def get_text():
+                return "Длинный ответ прозой без скобок " + "0123456789" * 6
+
+        agent.clipboard.ClipboardManager = FakeClipboard
+        try:
+            ans = client.extract_answer()
+            assert ans.startswith("Длинный ответ прозой")
+        finally:
+            agent.clipboard.ClipboardManager = original
 
     def test_save_all_answers_writes_md(self):
         driver = FakeDriver()
@@ -274,22 +375,28 @@ class TestQwenClient:
         # элементы для потока
         textarea = FakeElement("")
         driver.elements["textarea"] = [textarea]
+        # кнопка отправки появляется после ввода (React)
+        driver.elements[".chat-prompt-send-button button"] = [FakeElement()]
         # чип файла появится после дропа
         driver.elements[QWEN_SELECTORS["file_chip"][0]] = [FakeElement("chip")]
         # индикатор думания после отправки
         driver.elements[QWEN_SELECTORS["thinking_indicator"][0]] = [FakeElement("spinner")]
-        # кнопка copy после ответа
-        driver.elements[QWEN_SELECTORS["copy_answer_button"][0]] = [FakeElement("copy")]
-        # сообщение ассистента как fallback
-        driver.elements[QWEN_SELECTORS["assistant_message"][0]] = [FakeElement("ANSWER")]
+        # сообщение ассистента с кнопкой copy внутри (скоуп нового контракта)
+        node = FakeElement("ANSWER")
+        node.children[QWEN_SELECTORS["copy_answer_button"][0]] = [
+            FakeElement("copy")]
+        driver.elements[QWEN_SELECTORS["assistant_message"][0]] = [node]
 
         import agent.clipboard
         original = agent.clipboard.ClipboardManager
 
+        # копия короче min_len=50 считается промахом → текст длинный
+        long_answer = "ANSWER FROM CLIPBOARD " + "0123456789" * 5
+
         class FakeClipboard:
             @staticmethod
             def get_text():
-                return "ANSWER FROM CLIPBOARD"
+                return long_answer
 
         agent.clipboard.ClipboardManager = FakeClipboard
         try:
@@ -308,7 +415,7 @@ class TestQwenClient:
         assert result["stages"]["file_received"] > 0
         assert result["stages"]["thinking_started"] > 0
         assert result["stages"]["answer_ready"] > 0
-        assert result["answer"] == "ANSWER FROM CLIPBOARD"
+        assert result["answer"] == long_answer
         assert os.path.exists(out)
 
 

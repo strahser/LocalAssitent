@@ -29,6 +29,8 @@ def main(argv=None) -> int:
     parser.add_argument("--port", type=int, default=9222, help="Debug-порт Edge")
     parser.add_argument("--timeout-thinking", type=float, default=180, dest="timeout_thinking")
     parser.add_argument("--timeout-answer", type=float, default=900, dest="timeout_answer")
+    parser.add_argument("--new-chat", action="store_true",
+                        help="Начать новый чат перед задачей (обнулить контекст)")
     args = parser.parse_args(argv)
 
     logger = Logger(log_to_file=True, log_file="qwen_prompt_only.log")
@@ -41,6 +43,9 @@ def main(argv=None) -> int:
     client.connect(debug_port=args.port)
 
     # НЕ вызываем open_chat() — сохраняем текущую беседу пользователя.
+    if args.new_chat:
+        logger.log("🆕 новый чат перед задачей...")
+        client.new_chat()
     if not client.send_prompt(prompt):
         print("❌ Не удалось отправить промпт", file=sys.stderr)
         return 1

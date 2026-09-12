@@ -119,8 +119,126 @@ class QwenClient:
 
     # === Шаги потока ===
 
+    def _input_empty(self) -> bool:
+        """Поле ввода пусто (свежий чат, без черновика)."""
+        try:
+            v = self.driver.execute_script(
+                "const ta = document.querySelector("
+                "'textarea.message-input-textarea');"
+                "return ta ? ta.value : '';")
+            return not (v or "").strip()
+        except Exception:
+            return False
+
+    def _composer_healthy(self) -> bool:
+        """Здоров ли композитор в текущей вкладке (textarea имеет размер)."""
+        try:
+            r = self.driver.execute_script(
+                "const ta = document.querySelector("
+                "'textarea.message-input-textarea');"
+                "if (!ta) return null;"
+                "const b = ta.getBoundingClientRect();"
+                "return {w: b.width, h: b.height};")
+            return bool(r) and r["w"] > 100
+        except Exception:
+            return False
+
+    def _switch_to_healthy_tab(self) -> bool:
+        """Переключиться на вкладку Qwen со здоровым композитором.
+
+        Qwen иногда открывает /c/new-chat со схлопнувшимся layout
+        (splitter display:none, textarea 0x0) — в такой вкладке ввод
+        невозможен. Ищем вкладку, где у textarea есть размер.
+        """
+        try:
+            handles = list(self.driver.window_handles)
+        except Exception:
+            return False
+        for h in handles:
+            try:
+                self.driver.switch_to.window(h)
+                url = self.driver.current_url or ""
+                if "qwen.ai" not in url:
+                    continue
+                if self._composer_healthy():
+                    if self.logger:
+                        self.logger.log(f"✅ здоровая вкладка: {url[:60]}")
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _current_url(self) -> str:
+        try:
+            return self.driver.current_url or ""
+        except Exception:
+            return ""
+
+    def _click_new_chat(self) -> bool:
+        """Клик по кнопке «Новый чат» в сайдбаре. True — клик выполнен."""
+        try:
+            from selenium.webdriver.common.by import By
+        except Exception:
+            return False
+        for sel in self.selectors.get("new_chat", []):
+            try:
+                if sel.startswith("//"):
+                    els = self.driver.find_elements(By.XPATH, sel)
+                else:
+                    els = self.driver.find_elements(By.CSS_SELECTOR, sel)
+            except Exception:
+                continue
+            for el in els:
+                try:
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({block:'nearest'});", el)
+                    time.sleep(0.3)
+                    self.driver.execute_script("arguments[0].click();", el)
+                    return True
+                except Exception:
+                    continue
+        return False
+
+    def new_chat(self, timeout: float = 20) -> bool:
+        """Начать новый чат (обнулить контекст): клик «Новый чат» в сайдбаре.
+
+        Долгие методологические диалоги накапливают контекст и деградируют;
+        мост вызывает new_chat() перед независимыми задачами.
+        Возвращает True если URL сменился на /c/new-chat или новый /c/ чат.
+        """
+        old_url = self._current_url()
+        clicked = self._click_new_chat()
+        if not clicked:
+            if self.logger:
+                self.logger.log("❌ кнопка «Новый чат» не найдена", "ERROR")
+            return False
+        # верификация: свежая домашняя /c/new-chat / новый /c/uuid + здоровый
+        # композитор + пустое поле ввода. (Клик из уже-пустого /c/new-chat
+        # ведёт на домашнюю / — это тоже свежее состояние.)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            url = self._current_url()
+            home = url.rstrip("/") in ("https://chat.qwen.ai", "http://chat.qwen.ai")
+            if url and ("/c/new-chat" in url or home
+                        or (url != old_url and "/c/" in url)):
+                if self._composer_healthy() and self._input_empty():
+                    if self.logger:
+                        self.logger.log(f"✅ новый чат: {url[:60]}")
+                    return True
+            time.sleep(1.0)
+        if self.logger:
+            self.logger.log("⚠️ новый чат не подтвердился (URL не сменился)",
+                            "WARNING")
+        return False
+
     def open_chat(self) -> None:
-        """Открывает URL чата и ждёт появления body."""
+        """Открывает URL чата и ждёт появления body + здорового композитора."""
+        # сначала пробуем существующие вкладки (без перезагрузки чата)
+        try:
+            if self._switch_to_healthy_tab():
+                return
+        except Exception:
+            pass
         self.driver.get(self.url)
         if self.logger:
             self.logger.log(f"🌐 Открыт {self.url}")
@@ -130,12 +248,23 @@ class QwenClient:
                 if self.driver.execute_script(
                     "return document.body ? true : false;"
                 ):
-                    return
+                    break
             except Exception:
                 pass
             time.sleep(0.5)
+        else:
+            if self.logger:
+                self.logger.log("⚠️ Не дождались body за 15 секунд", "WARNING")
+        # дождаться здорового композитора (до 20с), иначе поискать по вкладкам
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if self._composer_healthy():
+                return
+            time.sleep(1.0)
+        if self._switch_to_healthy_tab():
+            return
         if self.logger:
-            self.logger.log("⚠️ Не дождались body за 15 секунд", "WARNING")
+            self.logger.log("⚠️ здоровый композитор не найден", "WARNING")
 
     def send_task_file(self, file_path: str) -> bool:
         """Загружает файл-задание drag-and-drop'ом. True — если загружен."""
@@ -200,79 +329,162 @@ class QwenClient:
                 continue
             for btn in els:
                 try:
-                    if btn.is_displayed():
-                        btn.click()
-                        if self.logger:
-                            self.logger.log(f"✅ клик по кнопке отправки: {sel}")
-                        return True
+                    # JS-клик первичен: selenium is_displayed врёт на этом UI
+                    # (для всех кнопок возвращает False), DOM-click срабатывает
+                    try:
+                        self.driver.execute_script(
+                            "arguments[0].click();", btn)
+                    except Exception:
+                        if btn.is_displayed():
+                            btn.click()
+                        else:
+                            continue
+                    if self.logger:
+                        self.logger.log(f"✅ клик по кнопке отправки: {sel}")
+                    return True
                 except Exception:
                     pass
-        try:
-            textarea.send_keys(Keys.RETURN)
-            if self.logger:
-                self.logger.log("✅ отправка через Enter")
-            return True
-        except Exception as e:
-            if self.logger:
-                self.logger.log(f"❌ отправка не удалась: {e}", "ERROR")
-            return False
+        # фолбэки клавиатурой: сначала Ctrl+Enter, затем Enter
+        for keys, name in ((Keys.CONTROL + Keys.RETURN, "Ctrl+Enter"),
+                           (Keys.RETURN, "Enter")):
+            try:
+                textarea.send_keys(keys)
+                if self.logger:
+                    self.logger.log(f"✅ отправка через {name}")
+                return True
+            except Exception as e:
+                if self.logger:
+                    self.logger.log(f"⚠️ {name} не сработал: {e}", "WARNING")
+        if self.logger:
+            self.logger.log("❌ отправка не удалась", "ERROR")
+        return False
 
-    def send_prompt(self, prompt: str) -> bool:
+    def send_prompt(self, prompt: str, wait_textarea: float = 30) -> bool:
         """Вставляет промпт (nativeSetter) и отправляет. True — если отправлен."""
-        textarea = self._find_textarea()
+        textarea = None
+        deadline = time.time() + wait_textarea
+        while time.time() < deadline:
+            textarea = self._find_textarea()
+            if textarea is not None:
+                break
+            time.sleep(1.0)
         if textarea is None:
             if self.logger:
                 self.logger.log("❌ textarea не найдена", "ERROR")
             return False
 
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.common.keys import Keys
+
+        # очистка поля ПЕРЕД вставкой — вдруг там остаток прошлой попытки
+        try:
+            self.driver.execute_script(
+                "arguments[0].focus(); arguments[0].value='';"
+                "arguments[0].dispatchEvent(new Event('input',{bubbles:true}));",
+                textarea)
+            time.sleep(0.3)
+        except Exception:
+            pass
+
+        def _react_send_rendered() -> bool:
+            """Дорисовал ли React кнопку отправки (состояние непустое).
+
+            В пустом поле в .message-input-right-button-send только голосовая
+            кнопка .omb__btn; после ввода текста появляется
+            .chat-prompt-send-button > button.send-button.
+            Проверяем ПРИСУТСТВИЕ в DOM (не видимость — is_displayed врёт).
+            """
+            try:
+                els = []
+                for sub in (".message-input-right-button-send [role='button']",
+                            ".message-input-right-button-send button",
+                            ".chat-prompt-send-button button"):
+                    els += self.driver.find_elements(By.CSS_SELECTOR, sub)
+                for el in els:
+                    cls = (el.get_attribute("class") or "")
+                    if "omb__btn" in cls:
+                        continue
+                    return True
+            except Exception:
+                pass
+            return False
+
+        # PRIMARY: CDP Input.insertText — доверенный ввод на уровне браузера,
+        # React обрабатывает как живой набор текста (paste/nativeSetter игнорит).
+        pasted = False
         try:
             textarea.click()
             time.sleep(0.3)
-            self.driver.execute_script(
-                """
-                const el = arguments[0];
-                const text = arguments[1];
-                const proto = el.tagName === 'TEXTAREA'
-                    ? window.HTMLTextAreaElement.prototype
-                    : window.HTMLDivElement.prototype;
-                const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-                nativeSetter.call(el, text);
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-                """,
-                textarea,
-                prompt,
-            )
-            time.sleep(0.5)
+            self.driver.execute_cdp_cmd("Input.insertText", {"text": prompt})
+            time.sleep(1.0)
+            value = self._get_input_value(textarea)
+            pasted = bool(value) and len(value) >= len(prompt) // 2
+            if self.logger:
+                self.logger.log(f"⌨️ cdp insertText: {'ок' if pasted else 'не вставилось'}")
         except Exception as e:
             if self.logger:
-                self.logger.log(f"⚠️ nativeSetter failed, send_keys: {e}", "WARNING")
-            try:
-                textarea.clear()
-                textarea.send_keys(prompt)
-            except Exception as e2:
-                if self.logger:
-                    self.logger.log(f"❌ вставка текста не удалась: {e2}", "ERROR")
-                return False
+                self.logger.log(f"❌ cdp insertText failed: {e}", "ERROR")
 
-        value = self._get_input_value(textarea)
-        if not value or len(value) < len(prompt) // 2:
+        if not pasted:
+            # FALLBACK 2: paste через буфер обмена (Ctrl+V)
+            try:
+                from agent.clipboard import ClipboardManager
+                textarea.click()
+                time.sleep(0.3)
+                if ClipboardManager.set_text(prompt):
+                    textarea.send_keys(Keys.CONTROL, "v")
+                    time.sleep(1.0)
+                    value = self._get_input_value(textarea)
+                    pasted = bool(value) and len(value) >= len(prompt) // 2
+                if self.logger:
+                    self.logger.log(f"📋 paste: {'ок' if pasted else 'не вставилось'}")
+            except Exception as e:
+                if self.logger:
+                    self.logger.log(f"❌ paste failed: {e}", "ERROR")
+
+        if not pasted:
+            # FALLBACK: nativeSetter + input-события
+            try:
+                self.driver.execute_script(
+                    """
+                    const el = arguments[0];
+                    const text = arguments[1];
+                    const proto = el.tagName === 'TEXTAREA'
+                        ? window.HTMLTextAreaElement.prototype
+                        : window.HTMLDivElement.prototype;
+                    const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                    nativeSetter.call(el, text);
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    """,
+                    textarea,
+                    prompt,
+                )
+                time.sleep(0.5)
+            except Exception as e:
+                if self.logger:
+                    self.logger.log(f"⚠️ nativeSetter failed: {e}", "WARNING")
+
+        if not _react_send_rendered():
             if self.logger:
-                self.logger.log("❌ текст не вставлен", "ERROR")
+                self.logger.log("❌ React не принял текст (кнопки отправки нет)",
+                                "ERROR")
             return False
 
         if not self._click_send_or_enter(textarea):
             return False
 
-        time.sleep(1.0)
+        time.sleep(1.5)
         after = self._get_input_value(textarea)
         if after == "":
             if self.logger:
                 self.logger.log("✅ промпт отправлен, поле очищено")
-        else:
-            if self.logger:
-                self.logger.log("⚠️ поле не очистилось после отправки", "WARNING")
-        return True
+            return True
+        # поле не очистилось — сообщение НЕ ушло: fail fast, не ждать ответ
+        if self.logger:
+            self.logger.log("❌ поле не очистилось — сообщение не отправлено",
+                            "ERROR")
+        return False
 
     def wait_thinking_started(self, timeout: float = 120) -> HtmlSnapshot:
         """Ждёт начала генерации (индикатор thinking или рост текста)."""
@@ -345,38 +557,105 @@ class QwenClient:
             prev_blank = blank
         return "\n".join(out).strip()
 
-    def _copy_message_via_button(self) -> str:
-        """Ищет и нажимает кнопку «Копировать» у последнего сообщения. '' — не удалось."""
+    def _last_assistant_node(self):
+        """Последнее сообщение ассистента (скоуп для кнопки «Копировать»)."""
         try:
-            from agent.clipboard import ClipboardManager
             from selenium.webdriver.common.by import By
         except Exception:
-            ClipboardManager = None
-            By = None
-        if By is None or ClipboardManager is None:
-            return ""
-
-        for sel in self.selectors["copy_answer_button"]:
+            return None
+        for sel in self.selectors["assistant_message"]:
             try:
                 els = self.driver.find_elements(By.CSS_SELECTOR, sel)
             except Exception:
                 continue
+            if els:
+                return els[-1]
+        return None
+
+    @staticmethod
+    def _braces_balanced(text: str) -> bool:
+        """Эвристика полноты JSON-ответа: есть `{` и скобки сбалансированы."""
+        return "{" in text and text.count("{") == text.count("}")
+
+    def _read_clipboard_stable(self, ClipboardManager, min_len: int = 50,
+                               tries: int = 8, interval: float = 0.4) -> str:
+        """Читать буфер до стабилизации длины (длинные copy дописываются с лагом).
+
+        Возвращает лучший (самый длинный) вариант ≥ min_len, иначе ''.
+        """
+        best = ""
+        prev = None
+        stable = 0
+        for _ in range(tries):
+            try:
+                cur = ClipboardManager.get_text() or ""
+            except Exception:
+                cur = ""
+            if len(cur) > len(best):
+                best = cur
+            if cur and cur == prev and len(cur) >= min_len:
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                stable = 0
+            prev = cur
+            time.sleep(interval)
+        if len(best) >= min_len:
+            return self.normalize_answer_text(best)
+        return ""
+
+    def _copy_message_via_button(self, min_len: int = 50) -> str:
+        """Кнопка «Копировать» строго внутри последнего сообщения ассистента.
+
+        Глобальный поиск цеплял чужие кнопки (сайдбар/тосты) — отсюда мусор
+        в ответе. Короткий текст (< min_len) считаем промахом → '' (фолбэк
+        extract_answer заберёт innerText узла).
+        """
+        try:
+            from agent.clipboard import ClipboardManager
+            from selenium.webdriver.common.by import By
+        except Exception:
+            return ""
+        node = self._last_assistant_node()
+        if node is None:
+            return ""
+        try:
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center'});", node)
+        except Exception:
+            pass
+        time.sleep(0.3)
+        # снять скрытие футера внутри узла
+        try:
+            self.driver.execute_script(
+                "arguments[0].querySelectorAll('div.response-message-footer')"
+                ".forEach(el => el.classList.remove("
+                "'response-message-footer-none'));",
+                node)
+        except Exception:
+            pass
+        for sel in self.selectors["copy_answer_button"]:
+            try:
+                els = node.find_elements(By.CSS_SELECTOR, sel)
+            except Exception:
+                continue
             for el in els:
                 try:
-                    if el.is_displayed():
-                        self.driver.execute_script(
-                            "arguments[0].scrollIntoView({block:'center'});", el
-                        )
-                        time.sleep(0.3)
-                        el.click()
-                        time.sleep(0.5)
-                        text = ClipboardManager.get_text() or ""
-                        if text:
-                            if self.logger:
-                                self.logger.log(
-                                    f"✅ ответ скопирован в буфер (длина {len(text)})"
-                                )
-                            return self.normalize_answer_text(text)
+                    self.driver.execute_script(
+                        "arguments[0].click();", el)
+                    text = self._read_clipboard_stable(ClipboardManager, min_len=min_len)
+                    if text:
+                        if self.logger:
+                            self.logger.log(
+                                f"✅ ответ скопирован из сообщения "
+                                f"(длина {len(text)})"
+                            )
+                        return text
+                    if self.logger:
+                        self.logger.log(
+                            "⚠️ копия слишком короткая/нестабильная, "
+                            "не то сообщение?", "WARNING")
                 except Exception:
                     continue
         return ""
@@ -390,27 +669,43 @@ class QwenClient:
 
         self._reveal_response_footer()
         text = self._copy_message_via_button()
+        node = self._last_assistant_node()
+
+        if text and "{" in text and not self._braces_balanced(text):
+            # копия JSON оборвана (длинный code-блок) — пробуем innerText узла:
+            # fences теряются, но текст полный; парсер моста (extract_json_from_text)
+            # берёт JSON от первой `{` и переживает номера строк.
+            try:
+                inner = self.driver.execute_script(
+                    "return arguments[0].innerText || '';", node) or "" if node is not None else ""
+            except Exception:
+                inner = ""
+            inner = self.normalize_answer_text(inner)
+            if inner and (self._braces_balanced(inner) or len(inner) > len(text)):
+                if self.logger:
+                    self.logger.log(
+                        f"✅ копия оборвана — взят innerText узла (длина {len(inner)})")
+                return inner
+            # innerText не лучше — возвращаем копию как есть (мост честно
+            # зафиксирует _error, сырец — в .raw.md)
+            return text
         if text:
             return text
 
-        # Фолбэк: текст последнего сообщения ассистента
-        if By is not None:
-            for sel in self.selectors["assistant_message"]:
-                try:
-                    els = self.driver.find_elements(By.CSS_SELECTOR, sel)
-                except Exception:
-                    continue
-                if els:
-                    try:
-                        text = els[-1].text or ""
-                    except Exception:
-                        text = ""
-                    if text:
-                        if self.logger:
-                            self.logger.log(
-                                f"✅ ответ извлечён из сообщения (длина {len(text)})"
-                            )
-                        return self.normalize_answer_text(text)
+        # Фолбэк: innerText последнего сообщения ассистента (без markdown,
+        # но надёжно — для JSON-ответов моста достаточно)
+        if node is not None:
+            try:
+                text = self.driver.execute_script(
+                    "return arguments[0].innerText || '';", node) or ""
+            except Exception:
+                text = ""
+            if text:
+                if self.logger:
+                    self.logger.log(
+                        f"✅ ответ извлечён из сообщения (длина {len(text)})"
+                    )
+                return self.normalize_answer_text(text)
         return ""
 
     def extract_all_answers(self) -> list:
