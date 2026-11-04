@@ -386,14 +386,26 @@ python pipeline.py --email user@mail.com --password pass
 1. **Кнопка «Копировать» скрыта до наведения мыши.**
    Футер ответа имеет класс `response-message-footer-none` (CSS `display: none`),
    кнопка появляется только при hover на сообщение.
-   - Реальный элемент: `div[role='button'][aria-label='Копировать']` внутри `div.response-message-footer`.
+   - Реальный элемент (11.2026): `button[class*='action-control-container-copy']`
+     внутри `div.response-message-footer`. У него `aria-label='Копировать'`, но такой же
+     `aria-label` есть у кнопок копирования code-блоков — их использовать НЕЛЬЗЯ,
+     иначе ответ обрезается до фрагмента кода.
    - Голый `button.copy-response-button` — это **не** кликабельный контрол (пустой, скрыт).
    - Решение: hover по блоку `div.qwen-chat-message-assistant` + снять класс скрытия JS:
      ```js
      document.querySelectorAll('div.response-message-footer')
        .forEach(el => el.classList.remove('response-message-footer-none'));
      ```
-   Реализовано в `QwenClient._reveal_response_footer()` (qwen/client.py).
+     Затем клик по `button[class*='action-control-container-copy']` (JS-click), очистка буфера
+     обмена перед кликом и поллинг буфера до стабилизации.
+   Реализовано в `QwenClient._copy_message_via_button()` / `extract_all_answers()` (qwen/client.py).
+   - **Аудит при поломке**: Qwen может переименовать виджеты. Если футерная кнопка не найдена
+     или буфер пустой/короткий — логировать кандидатов (`button[aria-label='Копировать']` с их
+     классами) и пометить ответ как `error` + фолбэк `innerText`. Обновлять селекторы
+     `copy_answer_button` в `qwen/selectors.py` / `detection/qwen_selectors.py`.
+   - **Не парсить** сырой `.innerText`/`.text` как основной Markdown-ответ: теряются fences и
+     появляются номера строк. Основной ответ — только результат кнопки «Копировать»; innerText
+     допустим лишь как помеченный fallback.
 
 2. **Блок ответа ассистента** — `div.qwen-chat-message-assistant`
    (НЕ `.chat.assistant` и НЕ `article` — такие селекторы находят пустой контейнер).

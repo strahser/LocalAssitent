@@ -78,6 +78,8 @@ QWEN_SELECTORS = {
     # Кнопки копирования блоков кода / сообщений Qwen (аналог copy_answer_button
     # из qwen/selectors.py + data-testid/class-фолбэки).
     "copy_button": [
+        "button[class*='action-control-container-copy']",
+        "button[class*='action-control-container'][class*='copy']",
         "button[aria-label*='copy' i]",
         "[data-testid*='copy' i]",
         "div[role='button'][aria-label*='copy' i]",

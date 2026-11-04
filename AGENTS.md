@@ -43,3 +43,6 @@
 - Browser automation requires Edge with remote debugging on port 9222 (config DEBUG_PORT, EDGE_USER_DATA_DIR)
 - Auth via DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD env vars (see .env.example)
 - Windows: use `python -m pytest` (scripts may not be on PATH)
+- Qwen answers: извлекать через футерную кнопку `button[class*='action-control-container-copy']`
+  (JS-click + очистка буфера + поллинг). Сырой `.innerText`/`.text` не использовать как основной
+  Markdown-ответ. При поломке селекторов — аудит кандидатов и фолбэк innerText (см. README §Известные проблемы Qwen UI).

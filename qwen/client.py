@@ -642,6 +642,11 @@ class QwenClient:
                 continue
             for el in els:
                 try:
+                    try:
+                        ClipboardManager.set_text("")
+                    except Exception:
+                        pass
+                    time.sleep(0.2)
                     self.driver.execute_script(
                         "arguments[0].click();", el)
                     text = self._read_clipboard_stable(ClipboardManager, min_len=min_len)
@@ -709,11 +714,18 @@ class QwenClient:
         return ""
 
     def extract_all_answers(self) -> list:
-        """Копирует ВСЕ ответы ассистента через кнопки «Копировать».
+        """Копирует ВСЕ ответы ассистента через футерную кнопку «Копировать».
+
+        Используется ТОЛЬКО кнопка с классом *action-control-container-copy*
+        (она копирует весь ответ в Markdown). Кнопки копирования code-блоков
+        (aria-label='Копировать' без этого класса) игнорируются — иначе
+        получается обрезанный мусор.
 
         Возвращает список dict: {'index': int, 'text': str, 'error': str|None}.
-        Наведение выполняется на каждый блок ответа, класс скрытия снимается,
-        буфер обмена читается после каждого клика.
+        При неудаче копирования (кнопка не найдена / буфер пустой/короткий)
+        делается аудит: в лог пишутся найденные кандидаты (классы/aria), а
+        фолбэком служит innerText узла (помечается в error). Сырой текст
+        ответа НЕ парсится как Markdown-мусор.
         """
         try:
             from agent.clipboard import ClipboardManager
@@ -745,16 +757,26 @@ class QwenClient:
                 )
                 time.sleep(0.3)
                 if ActionChains is not None:
-                    ActionChains(self.driver).move_to_element(message).perform()
+                    try:
+                        ActionChains(self.driver).move_to_element(message).perform()
+                    except Exception:
+                        pass
                     time.sleep(0.4)
-                self.driver.execute_script(
-                    "const el = arguments[0];"
-                    "el.querySelectorAll('div.response-message-footer')"
-                    ".forEach(f => f.classList.remove('response-message-footer-none'));",
-                    message,
-                )
+                # снять скрытие футера внутри узла
+                try:
+                    self.driver.execute_script(
+                        "const el = arguments[0];"
+                        "el.querySelectorAll('div.response-message-footer')"
+                        ".forEach(f => f.classList.remove('response-message-footer-none'));",
+                        message,
+                    )
+                except Exception:
+                    pass
+                time.sleep(0.3)
 
+                # поиск футерной кнопки копирования (приоритет — специфичный класс)
                 copied = ""
+                btn = None
                 for sel in self.selectors["copy_answer_button"]:
                     try:
                         els = message.find_elements(By.CSS_SELECTOR, sel)
@@ -763,21 +785,76 @@ class QwenClient:
                     for el in els:
                         try:
                             if el.is_displayed():
-                                el.click()
-                                time.sleep(0.6)
-                                copied = ClipboardManager.get_text() or ""
-                                if copied:
-                                    break
+                                btn = el
+                                break
                         except Exception:
                             continue
-                    if copied:
+                    if btn is not None:
                         break
 
-                if copied:
+                if btn is not None:
+                    # очистить буфер, чтобы не прочитать старое
+                    try:
+                        ClipboardManager.set_text("")
+                    except Exception:
+                        pass
+                    time.sleep(0.2)
+                    try:
+                        self.driver.execute_script("arguments[0].click();", btn)
+                    except Exception as e:
+                        if self.logger:
+                            self.logger.log(f"⚠️ клик по copy не удался: {e}", "WARNING")
+                    # поллинг буфера до стабилизации
+                    best = ""
+                    stable = 0
+                    prev = None
+                    for _ in range(25):
+                        time.sleep(0.4)
+                        try:
+                            cur = ClipboardManager.get_text() or ""
+                        except Exception:
+                            cur = ""
+                        if len(cur) > len(best):
+                            best = cur
+                        if cur and cur == prev and len(cur) >= 50:
+                            stable += 1
+                            if stable >= 2:
+                                break
+                        else:
+                            stable = 0
+                        prev = cur
+                    copied = best
+                else:
+                    # аудит: что реально есть в узле
+                    try:
+                        cand = message.find_elements(By.CSS_SELECTOR, "button[aria-label='Копировать']")
+                        classes = sorted({(c.get_attribute("class") or "")[:60] for c in cand})
+                    except Exception:
+                        classes = []
+                    if self.logger:
+                        self.logger.log(
+                            f"⚠️ аудит: футерная кнопка copy не найдена в ответе {i}. "
+                            f"Кандидатов aria='Копировать': {len(classes)}. "
+                            f"Классы: {classes}. Возможно, Qwen сменил виджеты — "
+                            f"обновите селекторы copy_answer_button.",
+                            "WARNING",
+                        )
+
+                if copied and len(copied) >= 50:
                     entry["text"] = self.normalize_answer_text(copied)
                 else:
-                    entry["text"] = self.normalize_answer_text(message.text or "")
-                    entry["error"] = "copy button not found/clicked, fallback .text"
+                    # фолбэк: innerText узла (без markdown-разметки)
+                    try:
+                        inner = self.driver.execute_script(
+                            "return arguments[0].innerText || '';", message
+                        ) or ""
+                    except Exception:
+                        inner = ""
+                    entry["text"] = self.normalize_answer_text(inner)
+                    entry["error"] = (
+                        "copy button not found/clicked or clipboard too short, "
+                        "fallback innerText"
+                    )
                 if self.logger:
                     self.logger.log(
                         f"✅ Ответ {i}: {len(entry['text'])} симв."
@@ -785,8 +862,10 @@ class QwenClient:
                     )
             except Exception as e:
                 entry["error"] = str(e)
+                if self.logger:
+                    self.logger.log(f"❌ Ответ {i}: {e}", "ERROR")
             results.append(entry)
-            time.sleep(0.8)
+            time.sleep(0.5)
 
         return results
 
