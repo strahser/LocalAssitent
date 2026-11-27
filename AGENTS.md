@@ -1,5 +1,54 @@
 # AGENTS.md
 
+## Конвейер «локальный ИИ + облачный ИИ» (приоритет: DeepSeek)
+
+Как строить пайплайн задачи с помощью LocalAssitent: локальный ИИ (opencode/агент)
+ставит задачу, облачный ИИ генерирует решение/код, локальный реализует, собирает и
+проверяет. Приоритет облачного ИИ: **DeepSeek** (chat.deepseek.com), запасной — Qwen
+(chat.qwen.ai).
+
+### Отправка задачи в DeepSeek (основной путь)
+
+```powershell
+python scripts\deepseek_send_task.py --file <task.txt>
+```
+
+- Файл задачи: **первая строка = путь сохранения ответа** (markdown), остальное — промпт.
+- Скрипт сам ждёт ответ (до 600 с), **копирует ответ через кнопку «Копировать»**
+  (`ResponseReader._copy_response_via_button` + `ClipboardManager`), сохраняет в markdown,
+  проверяет маркер `КОНЕЦ_ТЗ` (нет маркера → ответ обрезан, exit 3).
+- Браузер НЕ закрывается (контекст чата сохраняется для продолжения).
+
+### Чтение УЖЕ существующих ответов DeepSeek (без отправки)
+
+```powershell
+python scripts\deepseek_read_answers.py --index -1 --output out.md   # последний ответ
+python scripts\deepseek_read_answers.py --output all.md              # все ответы
+```
+
+- Читает через кнопку копирования: hover → панель действий (ds-flex с 5 кнопками,
+  ActionPanelFinder) → клик → системный буфер (ClipboardManager) → markdown.
+- Индекс: 0-based, отрицательный = с конца.
+
+### Qwen (запасной облачный ИИ)
+
+```powershell
+python scripts\qwen_task.py --file <task.md> --prompt "..." [--output qwen_answer.md]
+python scripts\qwen_read_all_answers.py --output out.md
+```
+
+### Правила конвейера
+
+- Промпты для облачного ИИ кладутся в `Tasks\Конвейер\Браузер\` / временную папку;
+  ответы — в `Tasks\00_Референсы\` (HeatLossRevit2) или `pipeline_output\` (LocalAssitent).
+- Обязательные маркеры в промпте: формат ответа `FILE: <путь>` + код, конец — `КОНЕЦ_ТЗ`,
+  сводка — `### SUMMARY total_files: N`.
+- Ответ облачного ИИ проверяется на полноту (маркер + сборка) перед реализацией.
+- **НЕ** делать `driver.refresh()` в чате DeepSeek — ломает SPA (сообщения перестают
+  рендериться, кнопка отправки disabled). Если чат сломан — попросить человека обновить
+  вкладку вручную.
+- Сборка/тесты после внедрения ответа — локально (см. AGENTS.md проекта HeatLossRevit2).
+
 ## Commands
 - Install: `pip install -r requirements.txt`
 - Run scenarios: `python main.py --scenario code|text|merge` (entry: main.py; config via config.py CLI)
